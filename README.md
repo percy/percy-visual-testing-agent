@@ -8,7 +8,29 @@ When an agent changes UI code, this plugin makes sure a Percy build runs, the di
 
 ---
 
-## Install
+## Get started — paste one prompt into your agent (recommended)
+
+Open your repo in your coding agent (Claude Code, GitHub Copilot, Cursor, Codex, Gemini, Antigravity — any agent, in agent mode) and paste:
+
+```
+Set up Percy visual testing in this repo for Percy project "<project name>" by following https://raw.githubusercontent.com/percy/percy-visual-testing-agent/main/AGENT-SETUP.md
+```
+
+Use the name of your Percy project (create one in Percy first, or let the agent create it). The agent works out which agent it is and then:
+
+1. installs this plugin for itself, inside your repo,
+2. connects your Percy project — credentials come from your environment or a gitignored file you fill in your editor, never the chat,
+3. adds the Percy SDK and your first snapshots,
+4. runs your first build (the baseline), then makes one small change — or, in a QA repo, simulates a bug in a single screenshot — and runs a second build so you see your first diff,
+5. hands you the approve-or-reject call in Percy, then suggests connecting your Git provider, CI or Slack.
+
+It asks before every install, every secrets-file change and every new snapshot, and never approves or rejects a build for you. You don't pick an agent or type install commands. The full instructions it follows are in [AGENT-SETUP.md](AGENT-SETUP.md).
+
+---
+
+## Install without the prompt (optional)
+
+Prefer to install it yourself? Each of these does the same install by hand; then run `/percy-setup` (next section).
 
 **Claude Code**
 ```bash
@@ -39,6 +61,8 @@ Outside Claude Code/Copilot (Cursor, Codex, Antigravity, Gemini Code Assist agen
 
 ## Setup — one command
 
+(The one prompt above runs this for you.)
+
 ```
 /percy-setup
 ```
@@ -58,9 +82,9 @@ You'll need your project's **`PERCY_TOKEN`** in the environment (Percy dashboard
 
 ## Start here
 
-**New to Percy — no visual tests yet.** Install → `/percy-setup` → say yes when it offers to integrate. The agent installs the right Percy SDK for your test framework, inserts the first `percySnapshot()` calls (with your approval), runs the first build, and helps you approve it as the baseline. From then on you're in the loop below. Growing coverage later is one command per file: `/percy-expand-coverage <test file>`.
+**New to Percy — no visual tests yet.** Paste the one prompt above (or install → `/percy-setup` → say yes when it offers to integrate). The agent installs the right Percy SDK for your test framework, inserts the first `percySnapshot()` calls (with your approval), runs the first build, and helps you approve it as the baseline. From then on you're in the loop below. Growing coverage later is one command per file: `/percy-expand-coverage <test file>`.
 
-**Already using Percy.** Install → `/percy-setup` → done. From now on, when you (or your agent) change UI code and open a PR: the intent gets written into the PR, the Percy build is watched automatically, every diff is reviewed against your intent + code, and the merge is gated — approvals become a one-line confirm, real bugs get fixed in a bounded iterate loop, and only the genuinely ambiguous cases ask for your eyes.
+**Already using Percy.** Paste the one prompt with your existing project's name (or install → `/percy-setup`) → done. From now on, when you (or your agent) change UI code and open a PR: the intent gets written into the PR, the Percy build is watched automatically, every diff is reviewed against your intent + code, and the merge is gated — approvals become a one-line confirm, real bugs get fixed in a bounded iterate loop, and only the genuinely ambiguous cases ask for your eyes.
 
 > **Got an open PR with a Percy build already?** Run `/percy-gate` directly — it backfills intent from your PR diff and gives you a verdict on the existing build in ~2 minutes. No rebuild needed.
 

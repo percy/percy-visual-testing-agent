@@ -1,6 +1,7 @@
 ---
 name: percy-setup
 description: "One-time Percy setup for this project. Verifies BrowserStack credentials, registers the project, detects paid-tier access for AI classification, and writes a local config the other Percy skills read from. Run this first."
+argument-hint: "[optional: Percy project name, e.g. 'checkout-web' — the dashboard's setup prompt passes it]"
 ---
 
 # Percy Setup
@@ -9,10 +10,10 @@ One-time configuration so the other Percy skills (`/percy-visual-intent`, `/perc
 
 ## What this skill does
 
-1. Verifies `PERCY_TOKEN` is available (project-scoped token).
+1. Connects the repo to a Percy project and makes its `PERCY_TOKEN` available — from BrowserStack credentials (finding or creating the project via the API), or a token the user already has.
 2. Detects whether the BrowserStack MCP server is configured for this IDE (informational — v0.1 uses REST directly anyway).
 3. Probes the user's tier — does this account have Percy AI classification?
-4. Persists detected state to `.percy/config.yml` (gitignored).
+4. Persists detected state to `.percy/config.yml` — committed with the repo (it holds no secrets); per-person settings go in the gitignored `.percy/config.local.yml`.
 
 ## User-Agent (every Percy API call)
 
@@ -40,6 +41,8 @@ PERCY_PLUGIN_UA="percy-visual-testing-agent/0.4.6 (agent=<agent>; channel=<chann
 
 One command in, the right journey out — "new to Percy" and "existing Percy user" both just run `/percy-setup`.
 
+**Project name passed in?** The user may give the Percy project name up front — as this skill's argument, or in the setup prompt copied from the Percy dashboard (`… for Percy project "<name>" …`, which sends the agent here via `AGENT-SETUP.md`). Keep it as `requested_project` for Step 1. It names a project the user already chose in Percy, so an **exact** match settles which project to use; everything else in this skill (every write, every secrets-file edit, every install) still asks as usual. With a `requested_project`, **connect the project first** (Step 1) and only then offer `/percy-integrate` from the table above: the user has just created the project and expects it connected before anything is installed.
+
 **Also determine the repo's role + regression branch — but only ask when a signal says to.** Downstream skills behave differently per role, so stamp it in config. Default silently to `repo_role: app`, `regression_branch: null` unless a signal is detected; **NEVER ask these questions on a cold-start or not-integrated project** (a user who hasn't run their first build has no regression flow to describe — the questions just read as noise):
 - **Role signal:** a suite-only repo is mostly test files with no app source; an app repo has the app + tests. Only ask "app repo, regression suite, or both?" when the tree genuinely looks suite-only (or mixed) — otherwise stamp `repo_role: app` without asking.
 - **Regression-branch signal:** branch names matching `pre.?prod|qa|staging|regression|release`; a non-default branch with recurring **non-PR** Percy builds (`GET /builds?filter[branch]=`); the project's `auto_approve_branch_filter` / default-base-branch settings. **Check CI files too** — the regression branch may only exist as a `PERCY_BRANCH` env var in the CI config, not as a local git branch. If a signal hits, confirm with the user once and persist as `regression_branch`; if nothing hits, stamp `null` silently. **More than one** (one per environment is common — e.g. `pre_prod` and `master`, each built nightly) → persist all of them as `regression_branches: [pre_prod, master]`. Store names **without** an `origin/` prefix even if Percy shows `origin/pre_prod` — downstream skills match both forms.
@@ -50,16 +53,25 @@ One command in, the right journey out — "new to Percy" and "existing Percy use
 
 **Fast path — BrowserStack credentials present? Skip the browser entirely.** If `BROWSERSTACK_USERNAME` + `BROWSERSTACK_ACCESS_KEY` are already in the env/secrets (common on teams, CI machines, and demos), the whole token journey collapses into one question — the Percy API can list projects, create one, and fetch its token under those creds:
 
+**`PERCY_TOKEN` already set** (environment or a secrets file — see "Check for an existing token first" below)? Use that path instead; don't fetch a second token.
+
+0. **Confirm whose account it is.** Credentials found in the shell may belong to another account (a work vs a personal BrowserStack account, or ones a teammate exported). Say which username you found — never the key — and where (*"Found BrowserStack credentials for `<username>` in your environment — use them for Percy?"*). If **both** `BROWSERSTACK_*` and the older `PERCY_USERNAME` / `PERCY_ACCESS_KEY` are set with **different** usernames, name both and ask which to use — then use only that pair for the rest of setup (Step 1c included). One answer, then carry on.
 1. **List** the account's organizations and Percy projects via the API (Basic auth with the BrowserStack creds). Exact endpoints — don't rediscover these:
    ```
-   GET  /api/v1/user/organizations                      # the account's orgs
-   GET  /api/v1/organizations/<org_id>/projects         # projects in an org
+   GET  /api/v1/user/organizations                                        # the account's orgs (attributes.slug)
+   GET  /api/v1/organizations/<org_slug>/projects?filter[search]=<text>    # projects in an org, substring search
    ```
+   - **Org slug, not the numeric id** — the id returns `403 forbidden` on this route too; that isn't a permissions problem.
+   - **Paged, 30 at a time.** Follow `meta.next_page` with `page[cursor]=<next_page>` until it is null. (`page=<n>` returns 500, and `page[limit]` is ignored.) Shared orgs hold thousands of projects, so never conclude "not found" from the first page: search with `filter[search]=<requested_project or repo name>` and page through the hits.
 2. **Recommend deterministically — never loop:**
-   - Recommend **reuse** ONLY on a strong match: a project whose **name** (`attributes.name`) matches this repo, or one already referenced by `.percy.yml` / `.percy/config.yml`. A **slug**-only match is NOT strong — slugs are immutable, so a renamed/archived project keeps its old repo-like slug forever (e.g. `zz-archived-…` projects); matching on it resurrects dead projects and their tokens. Recent activity alone is also NOT grounds to recommend reuse (an active project may be someone else's — wiring builds into it is the worst failure mode). Show recently-active projects as *options* with last-build timestamps.
+   - **`requested_project` given (Step 0)?** Search for it in every org (`filter[search]=<requested_project>`, all pages): first an exact, case-sensitive match on `attributes.name`; only if no name matches, an exact match on `attributes.slug` (the user typed it, so a slug match here is deliberate — unlike the repo-name guess below).
+     - **Exactly one match** → use it. **Skip the "create or reuse?" question** (step 3) and say which project you picked, with enough to spot a wrong one: *"Using Percy project `<name>` (org `<org>`, last updated `<updated-at>`), as named in your setup prompt."* Go to step 4 — its one question names this project again before anything is fetched or written.
+     - **More than one match** (same name in two orgs, or twice in one org) → list them with org, slug and last-updated, and ask which. Nothing else.
+     - **No exact match** (a typo, a different BrowserStack account, a near-miss in case or spacing) → never create or pick silently. Say it wasn't found under these credentials, list the closest names from the search (if any), and ask step 3's question with *create `<requested_project>`* as the recommendation. Don't list unrelated recently-active projects here — in a shared org they are other teams' projects.
+   - Recommend **reuse** ONLY on a strong match: a project whose **name** (`attributes.name`) matches this repo, or one already referenced by `.percy.yml` / `.percy/config.yml`. A **slug**-only match is NOT strong — slugs are immutable, so a renamed/archived project keeps its old repo-like slug forever (e.g. `zz-archived-…` projects); matching on it resurrects dead projects and their tokens. Recent activity alone is also NOT grounds to recommend reuse (an active project may be someone else's — wiring builds into it is the worst failure mode). Without a `requested_project`, you may show a few recently-active projects as *options*, with their `updated-at`.
    - Otherwise recommend **create new**, named after the repo — safe default.
-3. **Ask exactly once:** "Recommended: create `<repo-name>` (new). Or reuse: `<match>` (matches repo name, last build <when>). Which?" One answer, no follow-ups.
-4. **Create/select the project via the API, fetch its `PERCY_TOKEN`**, and write it directly to the gitignored secrets file — never print the token in chat. Exact contract (the create route is **org-scoped by SLUG**, and `type` is a required *attribute* meaning the project kind — NOT the JSON:API top-level type):
+3. **Ask exactly once:** "Recommended: create `<repo-name>` (new). Or reuse: `<match>` (matches repo name, last updated <when>). Which?" One answer, no follow-ups. If the answer is "not now" (or neither), **stop setup cleanly**: write no config and no hook, say nothing in Percy or the repo changed beyond what was already approved, and tell the user to run `/percy-setup <name>` again when ready.
+4. **Create/select the project via the API, fetch its `PERCY_TOKEN`**, and write it directly to the gitignored secrets file. Ask **once, before** creating, fetching or writing anything, naming the project and the file: *"I'll fetch `<project>`'s full-access token and save it to `<file>` (gitignored) — OK?"* Never print the token in chat. Exact contract (the create route is **org-scoped by SLUG**, and `type` is a required *attribute* meaning the project kind — NOT the JSON:API top-level type):
    ```
    POST /api/v1/organizations/<org_slug>/projects
    Content-Type: application/vnd.api+json
@@ -78,21 +90,23 @@ One command in, the right journey out — "new to Percy" and "existing Percy use
 
 Only when BrowserStack creds are absent does the browser walkthrough below apply.
 
+**No BrowserStack creds, but a `requested_project`?** The user came from the dashboard and has a BrowserStack account, so offer the fast path first: ask to add `BROWSERSTACK_USERNAME=` / `BROWSERSTACK_ACCESS_KEY=` placeholder lines to the gitignored secrets file (same rules as "Persist it locally" below; values from BrowserStack → Account → Settings (browserstack.com/accounts/settings)), let the user fill them **in their editor**, load them without printing them (`set -a; . "<absolute path>/.env"; set +a; <command>` in one shell call), and run the fast path above. If your permission rules won't let you read the file, say so and ask the user to export the two variables in the terminal that starts you, then restart you. Don't work around the rule. One pair of credentials covers the project token, approvals and smart-debug. If they'd rather not, fall back to the `PERCY_TOKEN` walkthrough below.
+
 **Check for an existing token first** — in this order, stop at the first hit:
 1. The shell environment (`PERCY_TOKEN` already exported).
-2. The project's local secrets files — follow the suite's own convention: `.env`, `.env.local`, `.env.test`, `.envrc` (direnv), `.percy/.env`, `cypress.env.json` (Cypress suites) — grep for `PERCY_TOKEN`. If found but not loaded, wire the loading rather than asking for the token again.
+2. The project's local secrets files — follow the suite's own convention: `.env`, `.env.local`, `.env.test`, `.envrc` (direnv), `.secrets`, `.percy/.env`, `cypress.env.json` (Cypress suites) — `.gitignore` often names the one in use — grep for `PERCY_TOKEN`. If found but not loaded, wire the loading rather than asking for the token again.
 
 **If none found, walk the user through getting one** — sized to where they are:
 
 **Brand new to Percy (no project yet):**
 1. Sign in at [percy.io](https://percy.io) with your BrowserStack account (create one if needed — free tier exists).
 2. **Create a Web project** (New Project → name it after this repo).
-3. Open **Project Settings** → copy the **`PERCY_TOKEN`** shown there (it's a write-only, per-project token).
+3. Open **Project Settings** → copy the project's **full-access** token as `PERCY_TOKEN` — not a write-only one. A write-only token uploads builds but can't read them back, so `/percy-review` and `/percy-gate` would fail (the probe below catches it).
 
-**Has a Percy project:** dashboard → the project → Project Settings → copy `PERCY_TOKEN`.
+**Has a Percy project:** dashboard → the project (`requested_project`, if one was passed) → Project Settings → copy the **full-access** token as `PERCY_TOKEN` (not a write-only one).
 
 **Persist it locally — the agent must never see the token.** Preference order:
-1. **Existing project secrets file first.** If the project already has one (`.env`, `.env.local`, `.envrc`, `.percy/.env`), add a `PERCY_TOKEN=` placeholder line **there** — it's already part of the project's conventions and loading. Verify it's gitignored before touching it; if it isn't, warn and don't put a secret in it.
+1. **Existing project secrets file first** — in this order: a secrets file that exists and is gitignored (`.env`, `.env.local`, `.envrc`, `.secrets`, `.percy/.env`); else a secrets path `.gitignore` already names but that doesn't exist yet (e.g. `.secrets`) — create it; only then option 2. Add a `PERCY_TOKEN=` placeholder line **there** — it's already part of the project's conventions and loading. Verify it's gitignored before touching it; if it isn't, warn and don't put a secret in it.
 2. **No secrets file? Create a gitignored `.env`** with the placeholder, ensure `.gitignore` covers it, and wire loading if the project has a convention (direnv, dotenv, `source .env` in the test script).
 3. **Shell profile — last resort only** (pollutes the user's global shell with a per-project secret): the user adds `export PERCY_TOKEN=web_xxx` themselves.
 
@@ -116,7 +130,7 @@ Test it with a probe call:
 curl -sS -H "Authorization: Token token=\"$PERCY_TOKEN\"" -H "User-Agent: $PERCY_PLUGIN_UA" \
   "https://percy.io/api/v1/builds?page%5Blimit%5D=1"
 ```
-A 200 response confirms the token works. 401/403 → bad token. Always send the plugin User-Agent (see above).
+A 200 response confirms the token works and can read builds. 401 → wrong or mistyped token. 403 → usually a **write-only** token: ask the user to swap in the project's full-access token (same Project Settings page). Always send the plugin User-Agent (see above).
 
 ### 1b. Check GitHub access (gh CLI)
 
@@ -127,14 +141,14 @@ Three workflows lean on GitHub: `/percy-visual-intent` (writes the intent sectio
 
 ### 1c. BrowserStack user credentials (approve/reject)
 
-**BrowserStack credentials (approve / flag / network-logs).** These are your **BrowserStack** username + access key — from BrowserStack → Account → Profile — in `BROWSERSTACK_USERNAME` / `BROWSERSTACK_ACCESS_KEY`, the same pair the BrowserStack SDKs use (so teams on BrowserStack Automate usually have them set already). The older names `PERCY_USERNAME` / `PERCY_ACCESS_KEY` are still accepted: use whichever pair is set. Look in `.percy/.env` and the repo's other gitignored secrets files (`.env`, `.env.local`, `.envrc`) first, then the shell environment. **People often have more than one BrowserStack account, so check the pair can see this project before relying on it:** `GET /api/v1/builds/<build id>` with HTTP Basic auth must return 200. If the first pair gets 401/403 and another pair is available (e.g. `BROWSERSTACK_*` in the shell vs `PERCY_*` or the repo's `.percy/.env`), try that one. If none can, say so plainly — *"Your BrowserStack credentials (`<username>`) don't have access to this Percy project — use an account in the project's Percy organization"* — and continue in recommendation mode. Never ask the user to paste credentials into the chat.
+**BrowserStack credentials (approve / flag / network-logs).** These are your **BrowserStack** username + access key — from BrowserStack → Account → Settings (browserstack.com/accounts/settings) — in `BROWSERSTACK_USERNAME` / `BROWSERSTACK_ACCESS_KEY`, the same pair the BrowserStack SDKs use (so teams on BrowserStack Automate usually have them set already). The older names `PERCY_USERNAME` / `PERCY_ACCESS_KEY` are still accepted: use whichever pair is set. Look in `.percy/.env` and the repo's other gitignored secrets files (`.env`, `.env.local`, `.envrc`) first, then the shell environment. **People often have more than one BrowserStack account, so check the pair can see this project before relying on it:** `GET /api/v1/builds/<build id>` with HTTP Basic auth must return 200. If the first pair gets 401/403 and another pair is available (e.g. `BROWSERSTACK_*` in the shell vs `PERCY_*` or the repo's `.percy/.env`), try that one. If none can, say so plainly — *"Your BrowserStack credentials (`<username>`) don't have access to this Percy project — use an account in the project's Percy organization"* — and continue in recommendation mode. Never ask the user to paste credentials into the chat.
 
 
 Approving/rejecting builds and smart-debug reads use these — one-time. `/percy-gate`'s approve/reject (`POST /reviews`) and `/percy-review`'s network-logs probe authenticate with **`BROWSERSTACK_USERNAME` + `BROWSERSTACK_ACCESS_KEY`** (HTTP Basic), not the project `PERCY_TOKEN` — a project token returns 403 on those endpoints.
 
-**Check for existing creds first** — same order as Step 1: the shell environment (`BROWSERSTACK_USERNAME` + `BROWSERSTACK_ACCESS_KEY` already exported), then the same project secrets files (`.env`, `.env.local`, `.env.test`, `.envrc`, `.percy/.env`, `cypress.env.json`) — grep for both names. If found but not loaded, wire the loading rather than asking again.
+**Check for existing creds first** — same order as Step 1: the shell environment (`BROWSERSTACK_USERNAME` + `BROWSERSTACK_ACCESS_KEY` already exported), then the same project secrets files (`.env`, `.env.local`, `.env.test`, `.envrc`, `.secrets`, `.percy/.env`, `cypress.env.json`) — grep for both names. If found but not loaded, wire the loading rather than asking again.
 
-**If missing, guide the user:** BrowserStack Dashboard → **Account** → **"Access Key"** (the username is shown alongside it). Persist `BROWSERSTACK_USERNAME=` / `BROWSERSTACK_ACCESS_KEY=` placeholder lines to the **same gitignored secrets file** Step 1 used — the user pastes the actual values **in their editor**, never in chat; the agent writes only the placeholders.
+**If missing, guide the user:** BrowserStack → Account → Settings (browserstack.com/accounts/settings) — the username and access key are shown together there. Persist `BROWSERSTACK_USERNAME=` / `BROWSERSTACK_ACCESS_KEY=` placeholder lines to the **same gitignored secrets file** Step 1 used — the user pastes the actual values **in their editor**, never in chat; the agent writes only the placeholders.
 
 **Verify with an authed probe:**
 ```
@@ -167,7 +181,7 @@ If the user wants to install MCP anyway:
 
 ### 3. Identify the project
 
-From the probe response in step 1, the first build's relationships tell you the project. Or extract `attributes.web-url` (looks like `https://percy.io/<org>/<project-slug>/builds/<id>`) and parse the slug.
+If Step 1 selected the project (a `requested_project` match, or the user's create/reuse answer), that's it. Otherwise, from the probe response in step 1, the first build's relationships tell you the project. Or extract `attributes.web-url` (looks like `https://percy.io/<org>/<project-slug>/builds/<id>`) and parse the slug.
 
 Store the project slug. Skills downstream use it for branch-scoped queries.
 
@@ -198,7 +212,7 @@ From the recent-builds probe (Step 4):
 - **A recent build is `review-state: approved` with a non-null `base-build`** → baseline established; AI diffs will work normally.
 
 Persist the result and, if cold, tell the user up front:
-> ⚠️ No approved baseline yet. Your first Percy build establishes the baseline — approve it in Percy, then subsequent builds get real visual diffs + AI classification. `/percy-review` will guide you through this.
+> ⚠️ No baseline yet. Your first Percy build establishes the baseline; the next build on the same branch gets real visual diffs + AI classification against it (on the default base branch it doesn't need approving first). `/percy-review` will guide you through this.
 
 ### 5. Write `.percy/config.yml`
 

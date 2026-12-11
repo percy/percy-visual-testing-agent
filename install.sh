@@ -7,6 +7,12 @@
 #   curl -fsSL https://raw.githubusercontent.com/percy/percy-visual-testing-agent/main/install.sh | bash -s -- --copilot
 #   ... | bash -s -- --qa              # QA / regression-suite repo (morning-triage instructions)
 #   ... | bash -s -- --copilot --qa    # both
+#   ... | bash -s -- --ref v0.4.6      # pin a release tag (or branch / commit) instead of main
+#
+# --ref <ref> (or PERCY_AGENT_REF=<ref>) pins every file this script downloads to that
+# tag/branch/commit, so an install is reproducible. Fetch install.sh itself from the
+# same ref. Default: main (what AGENT-SETUP.md installs) — pin a tag or commit only
+# when you need a reproducible or rolled-back install.
 #
 # What it does (all inside YOUR repo, nothing global):
 #   1. Downloads the Percy skills to .percy/skills/
@@ -23,19 +29,36 @@
 
 set -euo pipefail
 
-RAW="https://raw.githubusercontent.com/percy/percy-visual-testing-agent/main"
+REPO_RAW="https://raw.githubusercontent.com/percy/percy-visual-testing-agent"
+REF="${PERCY_AGENT_REF:-main}"
 SKILLS=(percy-setup percy-integrate percy-expand-coverage percy-migrate percy-visual-intent percy-run-build percy-status percy-watch percy-review percy-gate percy-troubleshoot)
 COPILOT=false
 QA=false
-for arg in "$@"; do
-  case "$arg" in
+while [ $# -gt 0 ]; do
+  case "$1" in
     --copilot) COPILOT=true ;;
     --qa) QA=true ;;
-    *) echo "Unknown option: $arg (supported: --copilot, --qa)" >&2; exit 1 ;;
+    --ref) [ $# -ge 2 ] || { echo "--ref needs a value (a tag, branch or commit)" >&2; exit 1; }; REF="$2"; shift ;;
+    --ref=*) REF="${1#--ref=}" ;;
+    *) echo "Unknown option: $1 (supported: --copilot, --qa, --ref <ref>)" >&2; exit 1 ;;
   esac
+  shift
 done
 
-echo "Percy Visual Testing Agent — installing into $(pwd)"
+# The ref ends up in a URL: allow only tag/branch/commit characters.
+if ! printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+  echo "Invalid --ref: $REF" >&2; exit 1
+fi
+RAW="$REPO_RAW/$REF"
+
+# Fail before touching the repo if the ref doesn't exist — a 404 mid-loop would
+# leave a half-installed .percy/skills/.
+if ! curl -fsSL -o /dev/null "$RAW/plugins/percy-visual-testing/skills/percy-setup/SKILL.md"; then
+  echo "Can't download the Percy skills at ref '$REF' — check that the ref exists and you're online." >&2
+  exit 1
+fi
+
+echo "Percy Visual Testing Agent ($REF) — installing into $(pwd)"
 
 # 1. Skills
 mkdir -p .percy/skills
@@ -99,8 +122,9 @@ if $COPILOT; then
   echo "  ✔ Copilot prompts → .github/prompts/ (/percy-setup, /percy-gate, …)"
 fi
 
-# 5. Install channel (for the plugin User-Agent; no personal data)
+# 5. Install channel (for the plugin User-Agent; no personal data) + the ref installed
 if $COPILOT; then echo "install-sh-copilot" > .percy/.install-channel; else echo "install-sh" > .percy/.install-channel; fi
+echo "$REF" > .percy/.install-ref
 
 echo
 echo "Done. Next: ask your agent to run the percy-setup workflow (Copilot: /percy-setup)."
